@@ -22,6 +22,8 @@ param(
   [string]$FioMsiUrl = "https://github.com/axboe/fio/releases/download/fio-3.41/fio-3.41-x64.msi"
 )
 
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -159,8 +161,10 @@ function Run-MemBench {
 # -------------------- CPU Benchmark (7-Zip) --------------------
 function Run-7z-Benchmark {
   param([string]$SevenZipExe, [int]$workers, [int]$targetSec)
-  $args = @("b", "-mmt=$workers")
-  $out = & $SevenZipExe @args 2>&1
+  $arguments = @("b", "-mmt=$workers")
+  $out = & $SevenZipExe @arguments 2>&1
+  Write-Host "7-Zip Benchmark Output:"
+  $out | ForEach-Object { Write-Host $_ }
   # MIPS extrahieren
   $regex = "([0-9]+(\.[0-9]+)?)\s*MIPS"
   $compLine = ($out -split "`r?`n") | Where-Object { $_ -match "(?i)compress(ing)?\s*:" } | Select-Object -Last 1
@@ -177,19 +181,28 @@ function Run-7z-Benchmark {
     tool = "7zip"
     workers = $workers
     duration_s = $targetSec
-    compress_mips = (Extract-Mips $compLine)
-    decompress_mips = (Extract-Mips $decoLine)
-    total_mips = (Extract-Mips $totLine)
+    compress_mips = if ($compLine) {
+      $fields = $compLine -split "\s+"
+      [double]($fields[-2])
+    } else { $null }
+    decompress_mips = if ($decoLine) {
+      $fields = $decoLine -split "\s+"
+      [double]($fields[-2])
+    } else { $null }
+    total_mips = if ($totLine) {
+      $fields = $totLine -split "\s+"
+      [double]($fields[-1])
+    } else { $null }
     raw_output = $out
   }
 }
 
 # -------------------- fio Jobs --------------------
 function Run-FioJob($fioExe, $name, $rw, $bs, $size, $numjobs, $durationSec) {
-  $args = @(
+  $arguments = @(
     "--name=$name","--ioengine=windowsaio","--rw=$rw","--bs=$bs","--size=$size",
     "--time_based=1","--runtime=$durationSec","--numjobs=$numjobs","--group_reporting=1",
-    "--direct=1","--randrepeat=0","--exitall=1","--output-format=json","--thread=1"
+    "--direct=1","--randrepeat=0","--exitall=1","--output-format=json","--thread=1","--unlink=1"
   )
 
 function Get-MeanLatency($job, $type) {
@@ -203,7 +216,7 @@ function Get-MeanLatency($job, $type) {
     }
 }
 
-  $json = & $fioExe @args 2>&1
+  $json = & $fioExe @arguments 2>&1
   if (-not $json) { return $null }
   $json = $json -join "`n"   
   # Debug-Ausgabe bei Fehler
@@ -235,6 +248,14 @@ function Get-MeanLatency($job, $type) {
 Ensure-Dir $WorkDir
 Ensure-Dir $OutDir
 
+# Speicherplatz-Check im WorkDir (mind. 12 GB)
+$workDrive = (Get-Item $WorkDir).PSDrive.Name
+$freeGB = [math]::Round((Get-PSDrive -Name $workDrive).Free / 1GB, 2)
+if ($freeGB -lt 12) {
+    Write-Host "❌ Nicht genug freier Speicherplatz im WorkDir-Laufwerk ($workDrive): $freeGB GB frei, mindestens 12 GB benötigt."
+    exit 1
+}
+
 # Install / Locate tools
 $SevenZipExe = Ensure-7Zip
 $fioExe = Ensure-Fio
@@ -247,10 +268,10 @@ $memRes = Run-MemBench -gb $MemGB -sec $DurationSec
 
 Write-Host "`n== Disk: fio Tests =="
 $diskJobs = @()
-$diskJobs += Run-FioJob -fioExe $fioExe -name "4k_randread"  -rw "randread"  -bs "4k" -size "2G" -numjobs 4 -durationSec $DurationSec
-$diskJobs += Run-FioJob -fioExe $fioExe -name "4k_randwrite" -rw "randwrite" -bs "4k" -size "2G" -numjobs 4 -durationSec $DurationSec
-$diskJobs += Run-FioJob -fioExe $fioExe -name "1M_read"      -rw "read"      -bs "1M" -size "2G" -numjobs 2 -durationSec $DurationSec
-$diskJobs += Run-FioJob -fioExe $fioExe -name "1M_write"     -rw "write"     -bs "1M" -size "2G" -numjobs 2 -durationSec $DurationSec
+$diskJobs += Run-FioJob -fioExe $fioExe -name "4k_randread"  -rw "randread"  -bs "4k" -size "1G" -numjobs 4 -durationSec $DurationSec
+$diskJobs += Run-FioJob -fioExe $fioExe -name "4k_randwrite" -rw "randwrite" -bs "4k" -size "1G" -numjobs 4 -durationSec $DurationSec
+$diskJobs += Run-FioJob -fioExe $fioExe -name "1M_read"      -rw "read"      -bs "1M" -size "1G" -numjobs 2 -durationSec $DurationSec
+$diskJobs += Run-FioJob -fioExe $fioExe -name "1M_write"     -rw "write"     -bs "1M" -size "1G" -numjobs 2 -durationSec $DurationSec
 $diskJobs = $diskJobs | Where-Object { $_ -ne $null }
 
 # Ergebnisobjekt
